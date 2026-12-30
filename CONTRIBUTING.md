@@ -40,7 +40,7 @@ ctest --test-dir build/gcc-debug --output-on-failure
 ```
 
 Run the sanitizer presets before submitting changes that touch memory,
-threading or SIMD code. Once they are available:
+threading or SIMD code:
 
 ```bash
 cmake --preset gcc-asan && cmake --build --preset gcc-asan
