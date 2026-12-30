@@ -64,7 +64,8 @@ void print_usage(std::ostream& os) {
           "filter options:\n"
           "  --dx M       Trace spacing in meters (required)\n"
           "  --dt S       Sample interval in seconds (default: from the binary header)\n"
-          "  --vmin V     Lower edge of the muted apparent velocity band in m/s, v = f/k\n"
+          "  --vmin V     Lower edge of the muted apparent velocity band in m/s\n"
+          "               (positive: arrivals get later along the traces)\n"
           "               (default -1500, or -vmax when only --vmax is given)\n"
           "  --vmax V     Upper edge of the muted band in m/s (default 1500)\n"
           "  --taper W    Width of the sigmoid band edges in m/s (default 100)\n"
@@ -429,7 +430,12 @@ int cmd_filter(const std::vector<std::string>& args) {
     }
 
     basalt::kernel::fft2d_forward(gather.real, gather.imag, rows, cols, scratch);
-    basalt::filter::apply_fk_filter(gather, rows, cols, params);
+    // Users give velocities of events in the gather: positive when arrivals get later along the
+    // traces. Under the forward transform such an event lies at v = f/k < 0, so mirror the band.
+    basalt::filter::FKParams spectral = params;
+    spectral.mute_vel_min = -params.mute_vel_max;
+    spectral.mute_vel_max = -params.mute_vel_min;
+    basalt::filter::apply_fk_filter(gather, rows, cols, spectral);
     basalt::kernel::fft2d_inverse(gather.real, gather.imag, rows, cols, scratch);
 
     // Crop and write with the original headers.
