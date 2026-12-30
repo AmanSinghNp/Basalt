@@ -21,10 +21,15 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 - Python package `basalt` (`pip install .`), with `fk_filter`, `fk_mute_weight`, `read_segy`, `read_trace_headers` and `write_segy`. It runs on any x86-64 CPU. Trace headers can be passed to Breccia as station positions.
 - C++ gather pipeline behind it: `basalt::fk_filter_gather` in `basalt/fk.hpp` takes gathers of any size, with reject and pass modes. `basalt/io/segy_file.hpp` and `basalt/io/trace_headers.hpp` read and write SEG-Y files with decoded trace headers. The contract is `docs/design/FK_PIPELINE.md`.
+- `basalt::fk_filter_gathers` filters many gathers of one shape in one call, several at a time. In Python, pass `fk_filter` a 3D array. Each gather gets exactly the result of filtering it alone on one thread.
 - Vendored pocketfft (BSD-3-Clause, header-only) in `third_party/pocketfft`.
 - Variable-length SEG-Y traces: `describe_segy` switches to a per-trace index (`SegyLayout::variable_length`, `trace_offsets`, `trace_sample_counts`, `trace_samples(i)`, `trace_offset(i)`, `min_samples_per_trace`) when the binary header's fixed-length flag is 0 (revision >= 1) and the trace headers' sample counts (bytes 115-116) contradict the fixed layout. Fixed-length files that merely leave the flag at 0 keep the fast fixed layout. The walk is overflow and bounds checked; truncated files and per-trace counts pointing past the end of the file throw `SegyFormatError`.
 - `SegyWriter` and `write_segy_like` preserve variable-length layouts (each trace is written with its own sample count).
 - `basalt inspect` prints `Variable-length traces: yes/no` and the minimum and maximum samples per trace; `basalt filter` zero-pads variable-length traces to the longest one for the 2D FFT and crops each trace back to its own length on output.
+
+### Changed
+
+- `fk_filter_gather` skips the transforms whose result is known in advance: padding rows, and frequencies the band passes or removes whole. It rejects NaN and infinite samples instead of returning a gather full of NaN.
 
 ### Fixed
 

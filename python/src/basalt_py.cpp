@@ -98,18 +98,21 @@ bool all_finite(const float* values, size_t count) {
     return true;
 }
 
-// 2D float32 gather from any array-like. Ragged lists, strings and other values that do not
-// convert to a numeric array are ValueError, as are arrays that are not 2D.
-FloatArray as_gather(const py::handle value, const char* func, const char* name) {
+// 2D float32 gather from any array-like, or with `stack` also a 3D array of gathers. Ragged lists,
+// strings and other values that do not convert to a numeric array are ValueError, as are arrays
+// with another number of dimensions.
+FloatArray as_gather(const py::handle value, const char* func, const char* name,
+                     bool stack = false) {
     FloatArray array = FloatArray::ensure(value);
     if (!array) {
         throw std::invalid_argument(
             std::string(func) + ": " + name +
             " must be a 2D array-like of numbers, shape (ntraces, nsamples)");
     }
-    if (array.ndim() != 2) {
+    if (array.ndim() != 2 && !(stack && array.ndim() == 3)) {
         throw std::invalid_argument(std::string(func) + ": " + name +
-                                    " must be a 2D array of shape (ntraces, nsamples), got " +
+                                    " must be a 2D array of shape (ntraces, nsamples)" +
+                                    (stack ? " or a 3D array of such gathers" : "") + ", got " +
                                     std::to_string(array.ndim()) + " dimensions");
     }
     return array;
@@ -148,7 +151,7 @@ py::array_t<float> filter_gather(const py::object& data, double dt, double dx, d
                                  double pad_factor, const py::object& edge_taper_traces,
                                  const py::object& edge_taper_samples, bool preserve_dc,
                                  const py::object& threads) {
-    const FloatArray gather = as_gather(data, "fk_filter", "data");
+    const FloatArray gather = as_gather(data, "fk_filter", "data", true);
     FKMuteParams params;
     params.dt = dt;
     params.dx = dx;
@@ -162,29 +165,31 @@ py::array_t<float> filter_gather(const py::object& data, double dt, double dx, d
     params.preserve_dc = preserve_dc;
     params.threads = to_count(threads, "threads");
 
-    const py::ssize_t nrows = gather.shape(0);
-    const py::ssize_t ncols = gather.shape(1);
-    const size_t ntraces = static_cast<size_t>(nrows);
-    const size_t nsamples = static_cast<size_t>(ncols);
+    const std::vector<py::ssize_t> shape(gather.shape(), gather.shape() + gather.ndim());
+    const bool is_stack = shape.size() == 3;
+    const size_t ngathers = is_stack ? static_cast<size_t>(shape[0]) : 1;
+    const size_t ntraces = static_cast<size_t>(shape[shape.size() - 2]);
+    const size_t nsamples = static_cast<size_t>(shape[shape.size() - 1]);
+    const size_t count = static_cast<size_t>(gather.size());
 
     // A NaN or inf sample would spread through every bin of the transform and come back as an
     // all-NaN gather, so it is rejected up front.
     const float* in_ptr = gather.data();
-    if (!all_finite(in_ptr, ntraces * nsamples)) {
+    if (!all_finite(in_ptr, count)) {
         throw std::invalid_argument(
             "fk_filter: data must contain only finite values (no NaN or inf)");
     }
 
-    py::array_t<float> out(std::vector<py::ssize_t>{nrows, ncols});
+    py::array_t<float> out(shape);
     // `gather` holds a reference to the input buffer for the whole call, so the raw pointers
     // stay valid while the GIL is released. Nothing below touches Python objects.
     float* out_ptr = out.mutable_data();
     {
         py::gil_scoped_release release;
-        fk_filter_gather(in_ptr, out_ptr, ntraces, nsamples, params);
+        fk_filter_gathers(in_ptr, out_ptr, ngathers, ntraces, nsamples, params);
     }
     // Finite input can still overflow float32 inside the transform (for example at 1e36 scale).
-    if (!all_finite(out_ptr, ntraces * nsamples)) {
+    if (!all_finite(out_ptr, count)) {
         throw std::invalid_argument(
             "fk_filter: output is not finite; the data is too large for the float32 transform");
     }
@@ -375,7 +380,9 @@ PYBIND11_MODULE(_basalt, m) {
     m.doc() = "basalt f-k mute filter and SEG-Y I/O (C++ core). Use the 'basalt' package.";
 
     m.def("fk_filter", &basalt::filter_gather,
-          "Filter a 2D gather (ntraces, nsamples) in f-k space and return a new float32 array.\n\n"
+          "Filter a gather (ntraces, nsamples) in f-k space and return a new float32 array.\n\n"
+          "A 3D array (ngathers, ntraces, nsamples) is filtered gather by gather. threads then "
+          "sets how many gathers run at the same time (0 for all cores). "
           "data is converted to C-contiguous float32. Complex data keeps only the real part "
           "(numpy emits ComplexWarning). NaN or inf samples, and output that overflows float32 "
           "(for example data near 1e36), raise ValueError. Float parameters accept any real "

@@ -1,9 +1,23 @@
 // F-K mute pipeline: edge tapers, 2D real-to-complex FFT (pocketfft), apparent-
 // velocity band weighting and complex-to-real inverse. Contract: docs/design/FK_PIPELINE.md.
+//
+// The 2D transform is evaluated in stages that give the same result as one 2D real FFT:
+//   1. Time-axis r2c on the ntraces data rows only. Padded trace rows are zero in time, so
+//      their time spectrum is zero and is written as zeros.
+//   2. Spatial c2c, weight and inverse c2c over the padded traces, for the mixed columns only.
+//      Columns whose weights are all exactly 1 are skipped, because that transform pair is the
+//      identity. Columns whose weights are all exactly 0 are zeroed. The mixed columns take one
+//      call pair however many runs they form (see transform_mixed_columns).
+//   3. Time-axis c2r on the ntraces rows that are cropped into the output.
+// Column classes are derived from the cached weight table, so they share its key and LRU.
+// The batch path (fk_batch.cpp) builds one weight table per call and passes it to
+// fk_internal::filter_gather_impl, which then reads it without touching the cache.
 
 #include "basalt/fk.hpp"
+#include "fk_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -20,6 +34,11 @@ namespace basalt {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+// Frequency column classes, stored per column with the weight table.
+constexpr uint8_t kColTransform = 0; // mixed weights: spatial forward, weight, inverse
+constexpr uint8_t kColOnes = 1;      // every weight is exactly 1.0f: spatial pair is the identity
+constexpr uint8_t kColZeros = 2;     // every weight is exactly 0.0f: the column is zero
 
 // Passes touching at least this many elements are split across worker threads. Smaller passes
 // run on the calling thread so that small gathers do not pay for thread creation.
@@ -81,15 +100,21 @@ BandCoeffs make_band(const FKMuteParams& p) {
 }
 
 // Raised-cosine step from 0 to 1 centred on edge `e` with half width `h`.
-// With h == 0 the edge is hard (the v <= e branch wins at v == e).
+// With h == 0 the edge is hard (the d <= -h branch wins at d == 0).
+// The offset d = v - e is formed once and compared with +-h. Forming e - h and e + h instead
+// overflows for |e| near DBL_MAX, which turns the cosine argument into NaN. The subtraction v - e
+// can overflow to +-inf only when |v - e| > DBL_MAX, which is far outside the transition because
+// h <= 0.5 * |e| < DBL_MAX. Inside the transition |d| < h, so d + h stays finite.
 inline double rise(double v, double e, double h) {
-    if (v <= e - h) {
+    const double d = v - e;
+    if (d <= -h) {
         return 0.0;
     }
-    if (v >= e + h) {
+    if (d >= h) {
         return 1.0;
     }
-    return 0.5 - 0.5 * std::cos(kPi * (v - (e - h)) / (2.0 * h));
+    // The ratio is formed before the multiplication by pi, since kPi * (d + h) can overflow.
+    return 0.5 - 0.5 * std::cos(kPi * ((d + h) / (2.0 * h)));
 }
 
 // Membership of apparent velocity v in [v_min, v_max], smoothed at both edges.
@@ -247,24 +272,71 @@ struct WeightCacheEntry {
     bool valid = false;
     uint64_t last_use = 0; // value of the per-thread use counter at the last hit or build
     WeightKey key{};
-    std::vector<float> table; // ntr_pad x nfreq, row i holds the bins of wavenumber index i
+    fk_internal::WeightTable table; // weights (ntr_pad x nfreq) and column classes (nfreq)
 };
 
-// Returns the ntr_pad x nfreq float weight table for `params`, building it on a miss. Tables
-// are cached per calling thread, at most kWeightCacheEntries of them. A hit counts as a use, and
-// on a miss when the cache is full the least recently used entry is overwritten. The reference
-// stays valid until the calling thread next calls this function.
-const std::vector<float>& weight_table(const FKMuteParams& params, size_t ntr_pad, size_t ns_pad,
-                                       double df, double dk, size_t nthreads) {
+// Builds the weight table and column classes for one geometry into `t`, on `nthreads` threads.
+void build_table(const FKMuteParams& params, const fk_internal::Geometry& geo, size_t nthreads,
+                 fk_internal::WeightTable& t) {
+    const size_t ntr_pad = geo.ntr_pad;
+    const size_t ns_pad = geo.ns_pad;
+    const double df = geo.df;
+    const double dk = geo.dk;
+
+    // f_j = j * df for j = 0 .. nfreq - 1; k_i = fftfreq(ntr_pad, dx)[i] (negative above the
+    // middle, numpy convention). Both are evaluated exactly as the per-bin loop always did.
+    const size_t nfreq = ns_pad / 2 + 1;
+    t.weights.resize(ntr_pad * nfreq);
+    float* table = t.weights.data();
+    const BandCoeffs band = make_band(params);
+    const size_t k_pos_max = (ntr_pad - 1) / 2;
+    for_each_row_range(ntr_pad, nthreads, ntr_pad * nfreq, [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            const double k_index = (i <= k_pos_max)
+                                       ? static_cast<double>(i)
+                                       : static_cast<double>(i) - static_cast<double>(ntr_pad);
+            const double k_cpm = k_index * dk;
+            float* row = table + i * nfreq;
+            for (size_t j = 0; j < nfreq; ++j) {
+                const double f_hz = static_cast<double>(j) * df;
+                row[j] = static_cast<float>(bin_weight(f_hz, k_cpm, band));
+            }
+        }
+    });
+
+    // Classify each frequency column by its float weights. This is one sequential pass over the
+    // table, and it runs only on a miss.
+    std::vector<uint8_t> all_one(nfreq, 1);
+    std::vector<uint8_t> all_zero(nfreq, 1);
+    for (size_t i = 0; i < ntr_pad; ++i) {
+        const float* row = table + i * nfreq;
+        for (size_t j = 0; j < nfreq; ++j) {
+            all_one[j] = static_cast<uint8_t>(all_one[j] & static_cast<uint8_t>(row[j] == 1.0f));
+            all_zero[j] = static_cast<uint8_t>(all_zero[j] & static_cast<uint8_t>(row[j] == 0.0f));
+        }
+    }
+    t.col_class.resize(nfreq);
+    for (size_t j = 0; j < nfreq; ++j) {
+        t.col_class[j] =
+            all_one[j] != 0 ? kColOnes : (all_zero[j] != 0 ? kColZeros : kColTransform);
+    }
+}
+
+// Returns the cache entry (weight table and column classes) for `params`, building it on a miss.
+// Entries are cached per calling thread, at most kWeightCacheEntries of them. A hit counts as a
+// use, and on a miss when the cache is full the least recently used entry is overwritten. The
+// reference stays valid until the calling thread next calls this function.
+const WeightCacheEntry& weight_table(const FKMuteParams& params, const fk_internal::Geometry& geo,
+                                     size_t nthreads) {
     thread_local std::vector<WeightCacheEntry> cache;
     thread_local uint64_t use_counter = 0;
 
     ++use_counter;
-    const WeightKey key = make_weight_key(params, ntr_pad, ns_pad);
+    const WeightKey key = make_weight_key(params, geo.ntr_pad, geo.ns_pad);
     for (WeightCacheEntry& entry : cache) {
         if (entry.valid && same_key(entry.key, key)) {
             entry.last_use = use_counter;
-            return entry.table;
+            return entry;
         }
     }
 
@@ -284,30 +356,132 @@ const std::vector<float>& weight_table(const FKMuteParams& params, size_t ntr_pa
     entry.valid = false;
     entry.last_use = use_counter;
 
-    // f_j = j * df for j = 0 .. nfreq - 1; k_i = fftfreq(ntr_pad, dx)[i] (negative above the
-    // middle, numpy convention). Both are evaluated exactly as the per-bin loop always did.
-    const size_t nfreq = ns_pad / 2 + 1;
-    entry.table.resize(ntr_pad * nfreq);
-    float* table = entry.table.data();
-    const BandCoeffs band = make_band(params);
-    const size_t k_pos_max = (ntr_pad - 1) / 2;
-    for_each_row_range(ntr_pad, nthreads, ntr_pad * nfreq, [&](size_t i0, size_t i1) {
-        for (size_t i = i0; i < i1; ++i) {
-            const double k_index = (i <= k_pos_max)
-                                       ? static_cast<double>(i)
-                                       : static_cast<double>(i) - static_cast<double>(ntr_pad);
-            const double k_cpm = k_index * dk;
-            float* row = table + i * nfreq;
-            for (size_t j = 0; j < nfreq; ++j) {
-                const double f_hz = static_cast<double>(j) * df;
-                row[j] = static_cast<float>(bin_weight(f_hz, k_cpm, band));
-            }
-        }
-    });
+    build_table(params, geo, nthreads, entry.table);
 
     entry.key = key;
     entry.valid = true;
-    return entry.table;
+    return entry;
+}
+
+// Scales n complex bins by one real weight per bin (real and imaginary parts alike).
+inline void scale_bins(std::complex<float>* p, const float* w, size_t n) {
+    // complex<float> is layout-compatible with float[2] ([complex.numbers]).
+    float* f = reinterpret_cast<float*>(p);
+    for (size_t j = 0; j < n; ++j) {
+        f[2 * j] *= w[j];
+        f[2 * j + 1] *= w[j];
+    }
+}
+
+// A run of consecutive frequency columns that share a class.
+struct ColRun {
+    size_t begin;
+    size_t end;
+    uint8_t cls;
+};
+
+// Spatial forward transform, weighting and inverse transform of the `w` columns starting at `c0`
+// of the spectrum (ntr_pad rows, stride nfreq), in place. The forward transform is unnormalised
+// and the inverse carries inv_ntr = 1 / ntr_pad, so the pair applied to all-ones weights is the
+// identity.
+void transform_columns(std::complex<float>* spec, const float* weights, size_t nfreq,
+                       size_t ntr_pad, size_t c0, size_t w, float inv_ntr, size_t nthreads) {
+    const pocketfft::shape_t shape{ntr_pad, w};
+    const pocketfft::shape_t axes{0};
+    const pocketfft::stride_t stride{
+        static_cast<std::ptrdiff_t>(nfreq * sizeof(std::complex<float>)),
+        static_cast<std::ptrdiff_t>(sizeof(std::complex<float>))};
+    std::complex<float>* block = spec + c0;
+    pocketfft::c2c<float>(shape, stride, stride, axes, true, block, block, 1.0f, nthreads);
+    for_each_row_range(ntr_pad, nthreads, ntr_pad * w, [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            scale_bins(block + i * nfreq, weights + i * nfreq + c0, w);
+        }
+    });
+    pocketfft::c2c<float>(shape, stride, stride, axes, false, block, block, inv_ntr, nthreads);
+}
+
+// Spatial forward transform, weighting and inverse transform of every mixed column (the runs of
+// class kColTransform), in place. Each column gets the transform pair of transform_columns.
+//
+// One mixed run is transformed where it lies. Several runs are packed first into a contiguous
+// ntr_pad x m block, so the whole set costs one forward and one inverse call. A call builds a
+// pocketfft plan and may start worker threads, so one call per run would make the fixed cost of a
+// gather grow with the number of runs, up to nfreq when the classes alternate. Packing copies the
+// mixed columns in and out once. The block is kept per calling thread, and at most one spectrum
+// in size.
+void transform_mixed_columns(std::complex<float>* spec, const float* weights, size_t nfreq,
+                             size_t ntr_pad, const std::vector<ColRun>& runs, float inv_ntr,
+                             size_t nthreads) {
+    size_t nmixed_runs = 0;
+    size_t m = 0;
+    const ColRun* single = nullptr;
+    for (const ColRun& r : runs) {
+        if (r.cls == kColTransform) {
+            ++nmixed_runs;
+            m += r.end - r.begin;
+            single = &r;
+        }
+    }
+    if (nmixed_runs == 0) {
+        return;
+    }
+    if (nmixed_runs == 1) {
+        transform_columns(spec, weights, nfreq, ntr_pad, single->begin, single->end - single->begin,
+                          inv_ntr, nthreads);
+        return;
+    }
+
+    // Column index of each packed column, ascending.
+    std::vector<size_t> cols;
+    cols.reserve(m);
+    for (const ColRun& r : runs) {
+        if (r.cls == kColTransform) {
+            for (size_t j = r.begin; j < r.end; ++j) {
+                cols.push_back(j);
+            }
+        }
+    }
+
+    thread_local std::vector<std::complex<float>> packed; // ntr_pad x m, row-major
+    packed.resize(ntr_pad * m);
+    std::complex<float>* pk = packed.data();
+    const pocketfft::shape_t shape{ntr_pad, m};
+    const pocketfft::shape_t axes{0};
+    const pocketfft::stride_t stride{static_cast<std::ptrdiff_t>(m * sizeof(std::complex<float>)),
+                                     static_cast<std::ptrdiff_t>(sizeof(std::complex<float>))};
+
+    for_each_row_range(ntr_pad, nthreads, ntr_pad * m, [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            const std::complex<float>* src = spec + i * nfreq;
+            std::complex<float>* dst = pk + i * m;
+            for (size_t q = 0; q < m; ++q) {
+                dst[q] = src[cols[q]];
+            }
+        }
+    });
+    pocketfft::c2c<float>(shape, stride, stride, axes, true, pk, pk, 1.0f, nthreads);
+    for_each_row_range(ntr_pad, nthreads, ntr_pad * m, [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            // The arithmetic is that of scale_bins, with the weight of each packed column found.
+            float* f = reinterpret_cast<float*>(pk + i * m);
+            const float* w = weights + i * nfreq;
+            for (size_t q = 0; q < m; ++q) {
+                f[2 * q] *= w[cols[q]];
+                f[2 * q + 1] *= w[cols[q]];
+            }
+        }
+    });
+    pocketfft::c2c<float>(shape, stride, stride, axes, false, pk, pk, inv_ntr, nthreads);
+    for_each_row_range(ntr_pad, nthreads, ntr_pad * m, [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            std::complex<float>* dst = spec + i * nfreq;
+            const std::complex<float>* src = pk + i * m;
+            for (size_t q = 0; q < m; ++q) {
+                dst[cols[q]] = src[q];
+            }
+        }
+    });
 }
 
 } // namespace
@@ -333,116 +507,191 @@ double fk_mute_weight(double f_hz, double k_cpm, const FKMuteParams& params) {
     return bin_weight(f_hz, k_cpm, make_band(params));
 }
 
-void fk_filter_gather(const float* in, float* out, size_t ntraces, size_t nsamples,
-                      const FKMuteParams& params) {
+namespace fk_internal {
+
+void validate_arguments(const FKMuteParams& params, size_t ntraces, size_t nsamples) {
     validate_params(params);
     validate_dims(ntraces, nsamples);
-    if (in == nullptr || out == nullptr) {
-        throw std::invalid_argument("fk: null input or output pointer");
-    }
+}
 
-    const size_t ntr_pad = fk_padded_traces(ntraces, params);
-    const size_t ns_pad = fk_padded_samples(nsamples, params);
-    const size_t nfreq = ns_pad / 2 + 1;
-    // The padded real grid holds ntr_pad * ns_pad elements and the spectrum ntr_pad * nfreq,
-    // with nfreq <= ns_pad. Reject a product that would wrap size_t before anything indexes
-    // or allocates with it. ns_pad >= 1, so the division is safe.
-    if (ntr_pad > std::numeric_limits<size_t>::max() / ns_pad) {
+Geometry check_geometry(const FKMuteParams& params, size_t ntraces, size_t nsamples) {
+    validate_params(params);
+    validate_dims(ntraces, nsamples);
+    Geometry geo{};
+    geo.ntr_pad = fk_padded_traces(ntraces, params);
+    geo.ns_pad = fk_padded_samples(nsamples, params);
+    geo.nfreq = geo.ns_pad / 2 + 1;
+    // The padded grid holds ntr_pad * ns_pad elements, and the spectrum ntr_pad * nfreq with
+    // nfreq <= ns_pad. Reject a product that would wrap size_t before anything indexes or
+    // allocates with it. ns_pad >= 1, so the division is safe.
+    if (geo.ntr_pad > std::numeric_limits<size_t>::max() / geo.ns_pad) {
         throw std::invalid_argument("fk: padded grid is too large");
     }
     // Frequency and wavenumber steps. A tiny dt or dx makes 1 / (n * step) overflow to inf, and
     // the zero bin would then be 0 * inf = NaN. A huge dt or dx makes n * step overflow to inf, so
     // the step becomes 0 and every bin collapses onto f = 0 or k = 0, which silently gives a wrong
     // result. Reject both before any buffer is allocated.
-    const double df = 1.0 / (static_cast<double>(ns_pad) * params.dt);
-    const double dk = 1.0 / (static_cast<double>(ntr_pad) * params.dx);
-    if (!(std::isfinite(df) && df > 0.0 && std::isfinite(dk) && dk > 0.0)) {
-        throw std::invalid_argument("fk: dt or dx is out of range; the frequency or wavenumber "
-                                    "step is not a positive finite value");
+    geo.df = 1.0 / (static_cast<double>(geo.ns_pad) * params.dt);
+    geo.dk = 1.0 / (static_cast<double>(geo.ntr_pad) * params.dx);
+    if (!(std::isfinite(geo.df) && geo.df > 0.0 && std::isfinite(geo.dk) && geo.dk > 0.0)) {
+        throw std::invalid_argument(
+            "fk: dt or dx is out of range; the frequency or wavenumber step is not a positive "
+            "finite value");
     }
-    const size_t nthreads = resolve_threads(params.threads);
-    const size_t grid_count = ntr_pad * ns_pad;
-    const size_t spec_count = ntr_pad * nfreq;
+    return geo;
+}
 
-    // Work buffers persist per calling thread, so repeated calls do not allocate or zero the
-    // whole grid. Every element that is read is written first (see the padding below).
-    // Retention: these buffers and the weight tables (see weight_table) are kept until the
-    // calling thread exits, not released after each call. For a 2048 x 2048 gather (padded
-    // 3072 x 3072) that is about 113 MB per calling thread: about 75 MB of work buffers plus two
-    // 19 MB weight tables.
-    thread_local std::vector<float> real;
-    thread_local std::vector<std::complex<float>> spec;
-    real.resize(grid_count);
-    spec.resize(spec_count);
+void build_weight_table(const FKMuteParams& params, const Geometry& geo, size_t threads,
+                        WeightTable& table) {
+    build_table(params, geo, threads, table);
+}
 
-    // Step 3: copy the input into the top-left of the padded buffer, with edge tapers. Only the
-    // padding is zeroed: columns nsamples .. ns_pad - 1 of the data rows and every row
-    // ntraces .. ntr_pad - 1.
+void filter_gather_impl(const float* in, float* out, size_t ntraces, size_t nsamples,
+                        const FKMuteParams& params, size_t nthreads, const WeightTable* shared,
+                        bool input_checked) {
+    validate_params(params);
+    validate_dims(ntraces, nsamples);
+    if (in == nullptr || out == nullptr) {
+        throw std::invalid_argument("fk: null input or output pointer");
+    }
+
+    const Geometry geo = check_geometry(params, ntraces, nsamples);
+    const size_t ntr_pad = geo.ntr_pad;
+    const size_t ns_pad = geo.ns_pad;
+    const size_t nfreq = geo.nfreq;
+    // Work buffers persist per calling thread, so repeated calls do not allocate. Retention:
+    // these buffers and the weight tables (see weight_table) are kept until the calling thread
+    // exits, and so is the packed block of transform_mixed_columns. For a 2048 x 2048 gather
+    // (padded 3072 x 3072) that is about 101 MB per calling thread: about 63 MB of work buffers
+    // plus two 19 MB weight tables. The packed block adds up to one 38 MB spectrum-sized buffer,
+    // and only when the mixed columns form several runs.
+    thread_local std::vector<float> real;               // ntraces x ns_pad (time domain)
+    thread_local std::vector<std::complex<float>> spec; // ntr_pad x nfreq (spectrum)
+    real.resize(ntraces * ns_pad);
+    spec.resize(ntr_pad * nfreq);
+    float* real_ptr = real.data();
+    std::complex<float>* spec_ptr = spec.data();
+    const pocketfft::shape_t time_shape{ntraces, ns_pad};
+    const pocketfft::shape_t time_axis{1};
+    const pocketfft::stride_t real_stride{static_cast<std::ptrdiff_t>(ns_pad * sizeof(float)),
+                                          static_cast<std::ptrdiff_t>(sizeof(float))};
+    const pocketfft::stride_t spec_stride{
+        static_cast<std::ptrdiff_t>(nfreq * sizeof(std::complex<float>)),
+        static_cast<std::ptrdiff_t>(sizeof(std::complex<float>))};
+
+    // Step 3: copy the data rows into the top-left of the padded grid, with edge tapers. Columns
+    // nsamples .. ns_pad - 1 are zeroed. Padded trace rows are never materialised. A non-finite
+    // input sample is detected here, before any transform, unless the caller has checked the input
+    // (input_checked). The copy writes only `real`, so `in` and `out` are untouched when the call
+    // throws.
     const std::vector<double> wt = make_edge_taper(ntraces, params.edge_taper_traces);
     const std::vector<double> ws = make_edge_taper(nsamples, params.edge_taper_samples);
-    float* real_ptr = real.data();
-    for_each_row_range(ntr_pad, nthreads, grid_count, [&](size_t t0, size_t t1) {
+    const bool check_input = !input_checked;
+    std::atomic<bool> nonfinite{false};
+    for_each_row_range(ntraces, nthreads, ntraces * nsamples, [&](size_t t0, size_t t1) {
+        bool bad = false;
         for (size_t t = t0; t < t1; ++t) {
-            float* dst = real_ptr + t * ns_pad;
-            if (t >= ntraces) {
-                std::fill(dst, dst + ns_pad, 0.0f);
-                continue;
-            }
             const float* src = in + t * nsamples;
+            float* dst = real_ptr + t * ns_pad;
             for (size_t s = 0; s < nsamples; ++s) {
+                if (check_input) {
+                    bad |= !std::isfinite(src[s]);
+                }
                 dst[s] = static_cast<float>(static_cast<double>(src[s]) * wt[t] * ws[s]);
             }
             std::fill(dst + nsamples, dst + ns_pad, 0.0f);
         }
-    });
-
-    // Step 4: forward real-to-complex 2D FFT over {traces, samples}. Strides in bytes.
-    const pocketfft::shape_t shape{ntr_pad, ns_pad};
-    const pocketfft::shape_t axes{0, 1};
-    const pocketfft::stride_t stride_real{static_cast<std::ptrdiff_t>(ns_pad * sizeof(float)),
-                                          static_cast<std::ptrdiff_t>(sizeof(float))};
-    const pocketfft::stride_t stride_spec{
-        static_cast<std::ptrdiff_t>(nfreq * sizeof(std::complex<float>)),
-        static_cast<std::ptrdiff_t>(sizeof(std::complex<float>))};
-
-    pocketfft::r2c<float>(shape, stride_real, stride_spec, axes, true, real_ptr, spec.data(), 1.0f,
-                          nthreads);
-
-    // Step 5: weight every bin by fk_mute_weight(f_j, k_i), from the per-thread weight cache.
-    // Nyquist row and column bins are not special-cased: the c2r inverse keeps only their
-    // Hermitian part, which matches numpy.fft.irfft2(rfft2(x) * w). Energy there requires
-    // aliased data (FK_PIPELINE.md section 3).
-    const std::vector<float>& weights = weight_table(params, ntr_pad, ns_pad, df, dk, nthreads);
-    const float* weight_ptr = weights.data();
-    std::complex<float>* spec_ptr = spec.data();
-    for_each_row_range(ntr_pad, nthreads, spec_count, [&](size_t i0, size_t i1) {
-        for (size_t i = i0; i < i1; ++i) {
-            // complex<float> is layout-compatible with float[2] ([complex.numbers]), so the real
-            // and imaginary parts are scaled by the same real weight.
-            float* p = reinterpret_cast<float*>(spec_ptr + i * nfreq);
-            const float* w = weight_ptr + i * nfreq;
-            for (size_t j = 0; j < nfreq; ++j) {
-                p[2 * j] *= w[j];
-                p[2 * j + 1] *= w[j];
-            }
+        if (bad) {
+            nonfinite.store(true, std::memory_order_relaxed);
         }
     });
+    if (nonfinite.load(std::memory_order_relaxed)) {
+        throw std::invalid_argument("fk: input contains NaN or infinite samples");
+    }
 
-    // Step 6: complex-to-real inverse 2D FFT with scale 1 / (ntr_pad * ns_pad).
-    // The padded buffer is free once the forward transform is done; reuse it for the result.
-    const float inv_scale =
-        static_cast<float>(1.0 / (static_cast<double>(ntr_pad) * static_cast<double>(ns_pad)));
-    pocketfft::c2r<float>(shape, stride_spec, stride_real, axes, false, spec_ptr, real_ptr,
-                          inv_scale, nthreads);
+    // Step 4a (A): forward time-axis r2c on the ntraces data rows.
+    pocketfft::r2c<float>(time_shape, real_stride, spec_stride, time_axis, true, real_ptr, spec_ptr,
+                          1.0f, nthreads);
+    // Padded trace rows have a zero time spectrum.
+    const size_t npad = ntr_pad - ntraces;
+    if (npad > 0) {
+        for_each_row_range(npad, nthreads, npad * nfreq, [&](size_t r0, size_t r1) {
+            std::fill(spec_ptr + (ntraces + r0) * nfreq, spec_ptr + (ntraces + r1) * nfreq,
+                      std::complex<float>(0.0f, 0.0f));
+        });
+    }
 
-    // Step 7: copy the valid top-left block out. `in` is no longer read, so aliasing is safe.
+    // Step 5: weights and column classes, either the caller's shared table or the per-thread
+    // cache. The shared table is only read, so concurrent calls may use it.
+    const WeightCacheEntry* cached = nullptr;
+    if (shared == nullptr) {
+        cached = &weight_table(params, geo, nthreads);
+    }
+    const WeightTable& table = shared != nullptr ? *shared : cached->table;
+    const float* weights = table.weights.data();
+
+    // Runs of consecutive columns that share a class.
+    std::vector<ColRun> runs;
+    for (size_t j = 0; j < nfreq;) {
+        const uint8_t cls = table.col_class[j];
+        size_t e = j + 1;
+        while (e < nfreq && table.col_class[e] == cls) {
+            ++e;
+        }
+        runs.push_back(ColRun{j, e, cls});
+        j = e;
+    }
+
+    // Step 4b (B): zero-weight columns are zeroed in every trace row. Ones-weight columns need no
+    // work, since their spatial pair is the identity and the time spectrum is already correct.
+    // For finite input both skips match the full 2D product up to float rounding, except where a
+    // float32 spectrum bin overflows to inf. There the full product gives NaN: inf * 0 in a
+    // zero-weight column, and inf in the spatial sums of a ones-weight column, which the inverse
+    // turns into NaN. The skips give 0 or a finite value instead.
+    bool any_zero = false;
+    for (const ColRun& r : runs) {
+        any_zero = any_zero || r.cls == kColZeros;
+    }
+    if (any_zero) {
+        for_each_row_range(ntr_pad, nthreads, ntr_pad * nfreq, [&](size_t i0, size_t i1) {
+            for (size_t i = i0; i < i1; ++i) {
+                std::complex<float>* row = spec_ptr + i * nfreq;
+                for (const ColRun& r : runs) {
+                    if (r.cls == kColZeros) {
+                        std::fill(row + r.begin, row + r.end, std::complex<float>(0.0f, 0.0f));
+                    }
+                }
+            }
+        });
+    }
+
+    // Steps 4c, 5, 6 (B) for the mixed columns. The spatial inverse carries 1 / ntr_pad and the
+    // time inverse below carries 1 / ns_pad, so a transformed column gets 1 / (ntr_pad * ns_pad),
+    // the full scale of section 4. A skipped ones column gets only 1 / ns_pad, which is correct
+    // because its spatial pair is the identity with no scale.
+    const float inv_ntr = static_cast<float>(1.0 / static_cast<double>(ntr_pad));
+    transform_mixed_columns(spec_ptr, weights, nfreq, ntr_pad, runs, inv_ntr, nthreads);
+
+    // Step 6 (A): complex-to-real inverse on the ntraces rows that are cropped into the output.
+    const float inv_ns = static_cast<float>(1.0 / static_cast<double>(ns_pad));
+    pocketfft::c2r<float>(time_shape, spec_stride, real_stride, time_axis, false, spec_ptr,
+                          real_ptr, inv_ns, nthreads);
+
+    // Step 7: copy the valid block out. `in` is no longer read, so aliasing is safe.
     for_each_row_range(ntraces, nthreads, ntraces * nsamples, [&](size_t t0, size_t t1) {
         for (size_t t = t0; t < t1; ++t) {
             const float* src = real_ptr + t * ns_pad;
-            float* dst = out + t * nsamples;
-            std::copy(src, src + nsamples, dst);
+            std::copy(src, src + nsamples, out + t * nsamples);
         }
     });
+}
+
+} // namespace fk_internal
+
+void fk_filter_gather(const float* in, float* out, size_t ntraces, size_t nsamples,
+                      const FKMuteParams& params) {
+    fk_internal::filter_gather_impl(in, out, ntraces, nsamples, params,
+                                    resolve_threads(params.threads), nullptr, false);
 }
 
 std::vector<float> fk_filter_gather(const std::vector<float>& in, size_t ntraces, size_t nsamples,

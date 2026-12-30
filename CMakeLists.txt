@@ -99,6 +99,7 @@ add_library(basalt_core
     src/internal/numa_memory.cpp
     src/internal/numa_topology.cpp
     src/internal/thread_pool.cpp
+    src/fk/fk_batch.cpp
     src/fk/fk_pipeline.cpp
     src/io/segy_file.cpp
     src/io/trace_headers.cpp
@@ -231,6 +232,7 @@ if(BASALT_BUILD_TESTS)
         tests/integrity/fk_filter_test.cpp
         tests/integrity/runtime_test.cpp
         tests/integrity/segy_writer_test.cpp
+        tests/integrity/fk_batch_test.cpp
         tests/integrity/fk_pipeline_test.cpp
         tests/integrity/segy_file_test.cpp
         tests/integrity/trace_headers_test.cpp
