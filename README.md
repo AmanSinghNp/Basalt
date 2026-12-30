@@ -14,6 +14,8 @@ Basalt is a C++ library for seismic frequency-wavenumber filtering with an imple
 The project provides:
 
 - a core library, `basalt_core`
+- a Python package, `basalt`, for NumPy arrays and SEG-Y files
+- the `basalt` command-line tool
 - benchmark tools for FFT, filter, and end-to-end pipeline evaluation
 - installation and CMake package support for downstream consumers
 - correctness and regression coverage across FFT, transpose, filtering, runtime, and I/O components
@@ -75,7 +77,7 @@ The `basalt` executable (built when `BASALT_BUILD_CLI` is ON) has three subcomma
 
 - `basalt info`: version, runtime CPU features and FTZ/DAZ state.
 - `basalt inspect <file.segy>`: revision, sample format, byte order, samples per trace (or the minimum and maximum when traces have different lengths, with a `Variable-length traces: yes/no` line), sample interval, trace and extended header counts, and the inline/crossline/CDP of the first and last trace.
-- `basalt filter <in.segy> <out.segy> --dx M [--dt S] [--vmin V] [--vmax V] [--taper W]`: apply an f-k velocity mute to the whole file treated as one gather (time samples along one axis, traces along the other; both zero-padded to powers of two). Apparent velocities `v = f/k` between `--vmin` and `--vmax` (m/s) are muted, so the defaults (-1500 to 1500, or `-vmax..vmax` when only `--vmax` is given) remove slow events such as ground roll. `--dx` (trace spacing in meters) is required; `--dt` defaults to the binary header sample interval. Variable-length SEG-Y files (SEG-Y rev 1/2 with the fixed-length flag 0 and per-trace sample counts in trace header bytes 115-116) are supported: each trace is zero-padded to the longest trace for the transform and cropped back to its own length on output, and the summary says so. The output keeps all headers byte for byte and stores samples as IEEE float, or IBM float if the input was IBM; other input sample formats are converted to IEEE float and the format code is updated. Inputs that need more working memory than 75% of RAM (about 16 bytes per padded sample) are refused; override with `--max-memory MB`.
+- `basalt filter <in.segy> <out.segy> --dx M [--dt S] [--vmin V] [--vmax V] [--taper W]`: apply an f-k velocity mute to the whole file treated as one gather (time samples along one axis, traces along the other; both zero-padded to powers of two). Apparent velocities between `--vmin` and `--vmax` (m/s) are muted, so the defaults (-1500 to 1500, or `-vmax..vmax` when only `--vmax` is given) remove slow events such as ground roll. A positive velocity means arrivals get later along the traces. `--dx` (trace spacing in meters) is required; `--dt` defaults to the binary header sample interval. Variable-length SEG-Y files (SEG-Y rev 1/2 with the fixed-length flag 0 and per-trace sample counts in trace header bytes 115-116) are supported: each trace is zero-padded to the longest trace for the transform and cropped back to its own length on output, and the summary says so. The output keeps all headers byte for byte and stores samples as IEEE float, or IBM float if the input was IBM; other input sample formats are converted to IEEE float and the format code is updated. Inputs that need more working memory than 75% of RAM (about 16 bytes per padded sample) are refused; override with `--max-memory MB`.
 
 ```bash
 basalt inspect shot.segy
@@ -84,7 +86,35 @@ basalt filter shot.segy shot_muted.segy --dx 12.5 --vmax 1500 --taper 200
 
 `basalt --help` and `basalt --version` print usage and version. Exit status is 0 on success, 1 for runtime errors (unreadable or invalid SEG-Y, I/O errors, out of memory) and 2 for usage errors. The library equivalent of the output step is `basalt::io::SegyWriter` / `write_segy_like` in `basalt/io/segy_writer.hpp`, which writes atomically through a temporary file.
 
-## Usage
+## Python
+
+```bash
+pip install git+https://github.com/AmanSinghNp/Basalt
+```
+
+This builds from source and needs a C++17 compiler. The package called `basalt` on PyPI is a different project.
+
+```python
+import basalt
+
+shot = basalt.read_segy("shot.segy")
+clean = basalt.fk_filter(shot["samples"], dt=shot["dt"], dx=12.5, v_min=-1500, v_max=1500)
+basalt.write_segy("clean.segy", clean, shot["dt"], headers=shot["headers"])
+```
+
+- Arrays are `(traces, samples)`, of any size.
+- `taper` is a fraction of the band edge, not m/s as in the command-line tool.
+- `read_segy` needs big-endian files with a fixed trace length. The command-line tool also reads little-endian and variable-length files.
+
+If the trace headers hold receiver positions as latitude and longitude, [Breccia](https://github.com/AmanSinghNp/breccia) can use them to locate earthquakes:
+
+```python
+import breccia
+
+stations = breccia.from_basalt_headers(shot["headers"])
+```
+
+## Usage from C++
 
 ```cpp
 #include <basalt/arena.hpp>
@@ -125,6 +155,15 @@ Notes:
 ctest --output-on-failure
 ```
 
+## Works with
+
+| Tool | What it does |
+| :-- | :-- |
+| [Breccia](https://github.com/AmanSinghNp/breccia) | Turns recordings or arrivals into located earthquakes. Reads Basalt's station positions |
+| [fast-trigger](https://github.com/AmanSinghNp/fast-trigger) | Finds possible arrivals in recordings |
+| [torch-friction](https://github.com/AmanSinghNp/torch-friction) | Fault friction laws you can train through in PyTorch |
+| [seismic-linter](https://github.com/AmanSinghNp/seismic-linter) | Finds future data leaking into earthquake forecasting code |
+
 ## Citation
 
 If you use Basalt in published work, please cite it. Machine-readable citation metadata is in [CITATION.cff](./CITATION.cff). DOI: [10.5281/zenodo.18907551](https://doi.org/10.5281/zenodo.18907551).
@@ -157,6 +196,7 @@ Benchmark output:
 
 - `include/basalt/` public headers
 - `src/` library implementation
+- `python/` Python package and its tests
 - `benchmarks/` performance tools
 - `tests/` integrity and integration coverage
 - `tools/` profiling and workflow helpers

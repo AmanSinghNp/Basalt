@@ -352,6 +352,33 @@ TEST(CliTest, FilterAttenuatesSlowEventAndKeepsFlatEvent) {
     EXPECT_LT(flat_out / flat_in, 1.1);
 }
 
+// The slow event arrives later along the traces, so it has a positive velocity: a positive band
+// removes it and the mirrored negative band leaves it alone.
+TEST(CliTest, FilterVelocitySignFollowsArrivalTimes) {
+    TempDir dir;
+    const Gather g = make_gather();
+    const std::string in_path = dir.file("in.segy");
+    write_file(in_path, build_segy(g));
+    const double before = rms(g.samples, g.ns, g.nt, 0, 400);
+
+    const auto remaining = [&](const std::string& name, const std::string& band) {
+        const std::string out_path = dir.file(name);
+        const RunResult r = run_cli("filter " + quote(in_path) + " " + quote(out_path) +
+                                    " --dx 5 --taper 50 " + band);
+        EXPECT_EQ(r.exit_code, 0) << r.output;
+        const Bytes out = read_file(out_path);
+        const SegyLayout lay = describe_segy(out.data(), out.size());
+        std::vector<float> filtered;
+        for (size_t j = 0; j < g.nt; ++j) {
+            const auto s = read_trace_samples(out.data(), out.size(), lay, j);
+            filtered.insert(filtered.end(), s.begin(), s.end());
+        }
+        return rms(filtered, g.ns, g.nt, 0, 400) / before;
+    };
+    EXPECT_LT(remaining("positive.segy", "--vmin 200 --vmax 1500"), 0.3);
+    EXPECT_GT(remaining("negative.segy", "--vmin=-1500 --vmax=-200"), 0.8);
+}
+
 TEST(CliTest, FilterPadsNonPowerOfTwoGathersAndTakesDtOverride) {
     TempDir dir;
     Gather g;
