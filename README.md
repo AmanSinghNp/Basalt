@@ -61,11 +61,12 @@ Build options:
 
 - `BASALT_BUILD_TESTS`: build the test suite (ON by default in a top-level build)
 - `BASALT_BUILD_BENCHMARKS`: build the benchmark executables (ON by default in a top-level build)
-- `BASALT_BUILD_CLI`: build the `basalt` diagnostic CLI (ON by default in a top-level build)
+- `BASALT_BUILD_CLI`: build the `basalt` command-line tool (ON by default in a top-level build)
+- `BASALT_BUILD_PYTHON`: build the Python extension (OFF by default; `pip install .` turns it on)
 
 ## Install
 
-Basalt installs the `basalt_core` library, public headers, and CMake package metadata. When `BASALT_BUILD_CLI` is ON, the install also includes the `basalt` diagnostic CLI.
+Basalt installs the `basalt_core` library, public headers, and CMake package metadata. When `BASALT_BUILD_CLI` is ON, the install also includes the `basalt` command-line tool.
 
 ```bash
 cmake --install . --config Release --prefix <install-prefix>

@@ -136,9 +136,7 @@ void FileMapping::cleanup() {
 }
 
 void FileMapping::advise_sequential() {
-    // On Windows, strictly speaking, we use FILE_FLAG_SEQUENTIAL_SCAN in CreateFile.
-    // However, if we wanted to be more granular, we could use PrefetchVirtualMemory (Win8+).
-    // For "Iron Foundation" compatibility (Windows 7+), CreateFile flag is sufficient.
+    // Nothing to do: the file is opened with FILE_FLAG_SEQUENTIAL_SCAN.
 }
 
 #else
