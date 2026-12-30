@@ -28,6 +28,7 @@ The format is based on Keep a Changelog and this project adheres to Semantic Ver
 
 ### Fixed
 
+- Builds on Linux name the plain x86-64 baseline explicitly. Compilers that default to a newer CPU level, such as the amd64v3 GCC of Ubuntu 26.04, used to put AVX2 everywhere, so the binary crashed on older CPUs. A `-march` in `CXXFLAGS` still wins.
 - `basalt filter --vmin/--vmax` with a band that is not symmetric muted events moving the opposite way. A positive velocity now means arrivals get later along the traces, as in the Python package.
 - f-k filter honours `mute_vel_min`: the mute band is `[mute_vel_min, mute_vel_max]` in signed apparent velocity `v = f/k`.
 - f-k filter uses the exact wavenumber (the `k + 1e-6` term is gone), keeps `H(f,k) == H(-f,-k)` exactly, and passes `k == 0` (including DC).

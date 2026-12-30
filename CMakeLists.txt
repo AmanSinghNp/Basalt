@@ -58,6 +58,12 @@ else()
     set(BASALT_ARCH_FLAGS -mtune=generic)
     if(BASALT_NATIVE_ARCH)
         list(APPEND BASALT_ARCH_FLAGS -march=native)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+           NOT CMAKE_CXX_FLAGS MATCHES "-march=")
+        # Some distributions build GCC to default to a newer CPU level (the
+        # amd64v3 packages of Ubuntu 26.04 emit AVX2 everywhere), so name the
+        # baseline. A -march in CMAKE_CXX_FLAGS / CXXFLAGS still wins.
+        list(APPEND BASALT_ARCH_FLAGS -march=x86-64)
     endif()
     set(BASALT_WARNING_FLAGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion)
 endif()
