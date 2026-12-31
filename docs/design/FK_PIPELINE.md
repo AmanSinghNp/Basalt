@@ -84,6 +84,15 @@ struct FKMuteParams {
 // (dt or dx so large that the product overflows, or so small that the reciprocal does).
 // Such an input is rejected rather than filtered, because every bin would otherwise collapse
 // onto f = 0 or k = 0 (or become NaN).
+// Any NaN or infinite input sample is rejected with std::invalid_argument ("fk: input contains
+// NaN or infinite samples"). The check runs in the copy-in pass, before any transform, and
+// writes nothing to `out`, so `in` is unchanged when the call throws, including when it aliases
+// `out`. Columns whose weights are all 0 or all 1 are skipped (an implementation detail). For
+// finite input this matches the full 2D product except where a float32 spectrum bin overflows to
+// infinity. There the full product gives NaN and a skip may give 0 or a finite value. Finite
+// input whose spectrum overflows is not otherwise detected, so the output may be NaN or infinite
+// and the caller must scale the data. The check is what keeps a non-finite sample from being
+// dropped in a skipped zero-weight column.
 // `in` and `out` may alias (in-place is allowed).
 void fk_filter_gather(const float* in, float* out,
                       size_t ntraces, size_t nsamples,
@@ -117,6 +126,21 @@ Steps:
    once per call per (i, j) or cached; no per-bin trig in a hot loop beyond that.
 6. Complex-to-real inverse with scale `1 / (ntr_pad * ns_pad)`.
 7. Copy the top-left `ntraces x nsamples` block to `out`.
+
+Steps 4-6 define the result, not the schedule. The implementation computes the same result
+(to float rounding) with less work: the time-axis r2c runs only on the `ntraces` data rows (the
+padded rows' spectra are zero); each frequency column whose weights are all exactly 1 skips both
+spatial transforms (they would cancel), and each column whose weights are all exactly 0 is
+zeroed without transforming; the time-axis c2r runs only on the `ntraces` rows that are
+cropped into `out`. The scale is split as `1 / ntr_pad` on transformed columns and `1 / ns_pad`
+on the time inverse.
+
+Batch form (`fk_filter_gathers`, declared in `basalt/fk.hpp`): filters `ngathers` consecutive
+gathers of one shape, gather `g` being the block at `in + g * ntraces * nsamples`. For
+`ngathers >= 2` each gather's result equals `fk_filter_gather` with `threads = 1` on that gather,
+for every `params.threads`. A non-finite sample in any gather throws before any output is written,
+so `out` is untouched and an aliased `in` is unchanged. The batch's thread and memory rules are in
+the comments of `basalt/fk.hpp`.
 
 Required numerical behaviour:
 - With `mode = Reject` and a band that contains no energy, output equals input to within
@@ -210,7 +234,8 @@ basalt.write_segy(path, samples, dt, format="ieee", headers=None)
 ```
 
 `data` is a 2D float32 array of shape `(ntraces, nsamples)` (C-contiguous; other dtypes
-are converted). Returns a new float32 array.
+are converted). Returns a new float32 array. A 3D array `(ngathers, ntraces, nsamples)` is filtered
+with `fk_filter_gathers`: every gather on its own, `threads` of them at a time.
 
 `read_trace_headers(path)` and `read_segy(path)["headers"]` return the same dict. Every value is
 a 1D NumPy array of length `ntraces`, with the keys below:

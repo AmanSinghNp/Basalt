@@ -13,6 +13,7 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1069,8 +1070,8 @@ TEST(FKPipeline, ParallelWeightTableAndMultiplyMatchSerial) {
     ASSERT_EQ(a.size(), b.size());
     double max_diff = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
-        max_diff =
-            std::max(max_diff, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+        const double diff = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        max_diff = std::max(max_diff, diff);
     }
     EXPECT_LE(max_diff, 1e-6);
 }
@@ -1144,4 +1145,599 @@ TEST(FKPipeline, ReusedThreadBuffersLeaveNoStalePadding) {
     });
     worker.join();
     EXPECT_EQ(reused, fresh);
+}
+
+// ---- Staged path (row pruning, column skipping) and non-finite input ----
+
+namespace {
+
+// Weights are exactly 1 everywhere: Reject of an empty band, taper 0, no edge tapers.
+FKMuteParams all_ones_params() {
+    FKMuteParams p = event_params();
+    p.v_min = 1e29;
+    p.v_max = 1e30;
+    p.taper = 0.0;
+    p.mode = FKMode::Reject;
+    p.edge_taper_traces = 0;
+    p.edge_taper_samples = 0;
+    return p;
+}
+
+// Weights are exactly 0 everywhere: Pass of an empty band with the DC bin not preserved.
+FKMuteParams all_zeros_params() {
+    FKMuteParams p = all_ones_params();
+    p.mode = FKMode::Pass;
+    p.preserve_dc = false;
+    return p;
+}
+
+// Random band, taper, mode, DC handling, padding and edge tapers, for the randomised test.
+FKMuteParams random_params(std::mt19937& rng) {
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const double pads[] = {1.0, 1.5, 2.0};
+    FKMuteParams p;
+    p.dt = 0.001 + 0.003 * u(rng);
+    p.dx = 5.0 + 15.0 * u(rng);
+    p.v_min = -2500.0 + 3000.0 * u(rng);
+    p.v_max = p.v_min + 100.0 + 2500.0 * u(rng);
+    p.taper = (rng() % 2 == 0) ? 0.0 : 0.3;
+    p.mode = (rng() % 2 == 0) ? FKMode::Reject : FKMode::Pass;
+    p.preserve_dc = (rng() % 2 == 0);
+    p.pad_factor = pads[rng() % 3];
+    p.edge_taper_traces = rng() % 4;
+    p.edge_taper_samples = rng() % 4;
+    return p;
+}
+
+// ||a - b|| / ||in||. Normalising by the input keeps the error meaningful when a reference or an
+// output is zero, which rel_rms cannot do.
+double error_vs_input(const std::vector<float>& a, const std::vector<float>& b,
+                      const std::vector<float>& in) {
+    double num = 0.0;
+    double den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        num += d * d;
+        den += static_cast<double>(in[i]) * static_cast<double>(in[i]);
+    }
+    return std::sqrt(num / den);
+}
+
+// Element-wise equality that treats NaN as equal to NaN (used for buffers that may hold NaN).
+bool same_values(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        const bool both_nan = std::isnan(a[i]) && std::isnan(b[i]);
+        if (!both_nan && a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Runs fn, which must throw std::invalid_argument naming the non-finite input.
+template <typename Fn> void expect_nonfinite_error(Fn&& fn) {
+    try {
+        fn();
+        ADD_FAILURE() << "expected std::invalid_argument";
+    } catch (const std::invalid_argument& e) {
+        EXPECT_NE(std::string(e.what()).find("NaN or infinite"), std::string::npos) << e.what();
+    } catch (...) {
+        ADD_FAILURE() << "expected std::invalid_argument";
+    }
+}
+
+} // namespace
+
+TEST(FKPipeline, StagedPathMatchesDirectReferenceRandomised) {
+    // Randomised configurations over every option the staged path branches on, at odd and even
+    // padded sizes, each run on one and on four threads. The direct reference shares no code with
+    // the pipeline. Column classes depend on the weights, so most sets are mixed; the all-ones,
+    // all-zeros and DC-only cases are covered by the next test and by ConsecutiveParamsDo....
+    std::mt19937 rng(20240601);
+    const std::pair<size_t, size_t> sizes[] = {
+        {1, 1}, {2, 5}, {7, 13}, {9, 33}, {13, 7}, {16, 20}, {15, 32}, {5, 40},
+    };
+    for (unsigned iter = 0; iter < 48; ++iter) {
+        const size_t ntr = sizes[iter % 8].first;
+        const size_t ns = sizes[iter % 8].second;
+        const FKMuteParams p = random_params(rng);
+        const auto in = random_gather(ntr, ns, 1000 + iter);
+        const auto ref = direct_fk_reference(in, ntr, ns, p);
+        for (size_t threads : {size_t{1}, size_t{4}}) {
+            FKMuteParams pt = p;
+            pt.threads = threads;
+            const auto out = fk_filter_gather(in, ntr, ns, pt);
+            EXPECT_LE(error_vs_input(out, ref, in), 1e-5)
+                << "iter " << iter << " ntr=" << ntr << " ns=" << ns << " threads=" << threads
+                << " mode=" << static_cast<int>(p.mode) << " pad=" << p.pad_factor;
+        }
+    }
+}
+
+TEST(FKPipeline, StagedPathColumnClassCasesMatchDirectReference) {
+    // Every column in one class (all ones: identity; all zeros), and a mixed set, at each padding
+    // factor with and without edge tapers. Odd sizes make the padded sizes differ from the data.
+    const double pads[] = {1.0, 1.5, 2.0};
+    for (double pad : pads) {
+        for (size_t edge : {size_t{0}, size_t{3}}) {
+            for (int kind = 0; kind < 3; ++kind) {
+                FKMuteParams p = kind == 0   ? all_ones_params()
+                                 : kind == 1 ? all_zeros_params()
+                                             : event_params();
+                p.pad_factor = pad;
+                // Edge tapers apply to every kind, so the one-class sets also run with them. The
+                // reference uses the same tapers, so the comparison is still exact.
+                p.edge_taper_traces = edge;
+                p.edge_taper_samples = edge;
+                const size_t ntr = 9;
+                const size_t ns = 33;
+                const auto in = random_gather(ntr, ns, 300 + static_cast<unsigned>(kind));
+                const auto out = fk_filter_gather(in, ntr, ns, p);
+                const auto ref = direct_fk_reference(in, ntr, ns, p);
+                EXPECT_LE(error_vs_input(out, ref, in), 1e-5)
+                    << "kind " << kind << " pad " << pad << " edge " << edge;
+                if (kind == 0 && edge == 0) {
+                    // Identity: the spatial pair is skipped, so the output is the input.
+                    EXPECT_LE(error_vs_input(out, in, in), 1e-5) << "pad " << pad;
+                }
+                if (kind == 1) {
+                    // All weights zero: exact zeros, not merely small.
+                    EXPECT_TRUE(
+                        std::all_of(out.begin(), out.end(), [](float v) { return v == 0.0f; }))
+                        << "pad " << pad;
+                }
+            }
+        }
+    }
+}
+
+TEST(FKPipeline, StagedPathColumnClassesAreThreadIndependent) {
+    // 1001 x 1500 is large enough for the parallel passes with four workers. Each result is
+    // computed on a fresh thread, so no weight cache entry is reused.
+    const size_t ntr = 1001;
+    const size_t ns = 1500;
+    const auto in = random_gather(ntr, ns, 83);
+    FKMuteParams mixed = event_params();
+    mixed.mode = FKMode::Pass;
+    const FKMuteParams configs[] = {all_ones_params(), all_zeros_params(), mixed};
+    for (const FKMuteParams& base : configs) {
+        FKMuteParams p1 = base;
+        p1.threads = 1;
+        FKMuteParams p4 = base;
+        p4.threads = 4;
+        const auto one = filter_on_fresh_thread(in, ntr, ns, p1);
+        const auto four = filter_on_fresh_thread(in, ntr, ns, p4);
+        EXPECT_LE(error_vs_input(four, one, in), 1e-6);
+    }
+    const auto identity = filter_on_fresh_thread(in, ntr, ns, configs[0]);
+    EXPECT_LE(error_vs_input(identity, in, in), 1e-5);
+    const auto zeros = filter_on_fresh_thread(in, ntr, ns, configs[1]);
+    EXPECT_TRUE(std::all_of(zeros.begin(), zeros.end(), [](float v) { return v == 0.0f; }));
+}
+
+TEST(FKPipeline, ConsecutiveParamsDoNotReuseColumnClasses) {
+    // One thread, one gather size, and configurations whose column classes differ: all ones, all
+    // zeros, only the DC column transformed, and two mixed bands. A class kept from an earlier
+    // configuration would leave a column untransformed or zeroed, so every step is checked against
+    // the direct reference and against a fresh thread.
+    FKMuteParams dc_only = all_zeros_params();
+    dc_only.preserve_dc = true; // Pass, empty band: only the DC bin keeps weight 1
+    FKMuteParams mixed = event_params();
+    mixed.mode = FKMode::Pass;
+    FKMuteParams mixed_shift = mixed;
+    mixed_shift.v_min = -800.0;
+    const FKMuteParams sequence[] = {
+        all_ones_params(),  all_zeros_params(), mixed, all_ones_params(), dc_only,
+        all_zeros_params(), mixed_shift,        mixed, all_ones_params(),
+    };
+    const size_t ntr = 9;
+    const size_t ns = 33;
+    const auto in = random_gather(ntr, ns, 89);
+    size_t step = 0;
+    for (const FKMuteParams& p : sequence) {
+        const auto out = fk_filter_gather(in, ntr, ns, p);
+        const auto ref = direct_fk_reference(in, ntr, ns, p);
+        EXPECT_LE(error_vs_input(out, ref, in), 1e-5) << "step " << step;
+        ++step;
+    }
+
+    const size_t big_ntr = 40;
+    const size_t big_ns = 90;
+    const auto big_in = random_gather(big_ntr, big_ns, 97);
+    for (const FKMuteParams& p : sequence) {
+        EXPECT_EQ(fk_filter_gather(big_in, big_ntr, big_ns, p),
+                  filter_on_fresh_thread(big_in, big_ntr, big_ns, p));
+    }
+}
+
+namespace {
+
+// Column classes of the padded spectrum: '1' when every weight is exactly 1, '0' when every weight
+// is exactly 0, 'm' otherwise. Weights come from the public fk_mute_weight, so the expectations do
+// not depend on the pipeline's own classification.
+std::string column_classes(size_t ntr, size_t ns, const FKMuteParams& p) {
+    const size_t n0 = fk_padded_traces(ntr, p);
+    const size_t n1 = fk_padded_samples(ns, p);
+    const size_t nf = n1 / 2 + 1;
+    const double df = 1.0 / (static_cast<double>(n1) * p.dt);
+    const double dk = 1.0 / (static_cast<double>(n0) * p.dx);
+    std::string cls(nf, '?');
+    for (size_t j = 0; j < nf; ++j) {
+        bool all_one = true;
+        bool all_zero = true;
+        for (size_t i = 0; i < n0; ++i) {
+            const double k_index = (i <= (n0 - 1) / 2)
+                                       ? static_cast<double>(i)
+                                       : static_cast<double>(i) - static_cast<double>(n0);
+            const float w =
+                static_cast<float>(fk_mute_weight(static_cast<double>(j) * df, k_index * dk, p));
+            all_one = all_one && w == 1.0f;
+            all_zero = all_zero && w == 0.0f;
+        }
+        cls[j] = all_one ? '1' : (all_zero ? '0' : 'm');
+    }
+    return cls;
+}
+
+// Number of frequency positions at which the column class changes.
+size_t class_changes(const std::string& cls) {
+    size_t n = 0;
+    for (size_t j = 1; j < cls.size(); ++j) {
+        n += cls[j] != cls[j - 1] ? 1 : 0;
+    }
+    return n;
+}
+
+} // namespace
+
+TEST(FKPipeline, StagedPathAllThreeClassesInOneCall) {
+    // Pass of a band that contains zero velocity, taper 0. Column 0 is all ones (DC kept, v = 0
+    // inside the band). Pass keeps |v| <= 400, that is |k| >= f / 400, and the largest wavenumber
+    // is 0.1 cycles/m here, so above f = 40 Hz every bin is outside the band and those columns are
+    // all zeros. Between them the columns are mixed. All three classes go through one call.
+    FKMuteParams p = event_params();
+    p.mode = FKMode::Pass;
+    p.v_min = -400.0;
+    p.v_max = 400.0;
+    p.taper = 0.0;
+    const size_t ntr = 24;
+    const size_t ns = 80;
+    const std::string cls = column_classes(ntr, ns, p);
+    EXPECT_EQ(cls[0], '1') << cls;
+    EXPECT_NE(cls.find('0'), std::string::npos) << cls;
+    EXPECT_NE(cls.find('m'), std::string::npos) << cls;
+
+    const auto in = random_gather(ntr, ns, 401);
+    const auto ref = direct_fk_reference(in, ntr, ns, p);
+    for (size_t threads : {size_t{1}, size_t{4}}) {
+        FKMuteParams pt = p;
+        pt.threads = threads;
+        const auto out = fk_filter_gather(in, ntr, ns, pt);
+        EXPECT_LE(error_vs_input(out, ref, in), 1e-5) << "threads " << threads << " " << cls;
+    }
+}
+
+TEST(FKPipeline, StagedPathInterleavedColumnClassesMatchDirectReference) {
+    // A narrow band above zero velocity, so whether a frequency column holds a wavenumber in the
+    // band alternates along frequency. Reject interleaves all-ones and mixed columns; Pass
+    // interleaves all-zeros and mixed columns. Both are checked against the direct reference.
+    const size_t ntr = 24;
+    const size_t ns = 80;
+    const auto in = random_gather(ntr, ns, 409);
+    for (FKMode mode : {FKMode::Reject, FKMode::Pass}) {
+        FKMuteParams p = event_params();
+        p.v_min = 1475.0;
+        p.v_max = 1525.0;
+        p.taper = 0.0;
+        p.mode = mode;
+        const std::string cls = column_classes(ntr, ns, p);
+        EXPECT_GE(class_changes(cls), size_t{20}) << cls;
+        EXPECT_NE(cls.find(mode == FKMode::Reject ? '1' : '0'), std::string::npos) << cls;
+        EXPECT_NE(cls.find('m'), std::string::npos) << cls;
+
+        const auto ref = direct_fk_reference(in, ntr, ns, p);
+        for (size_t threads : {size_t{1}, size_t{4}}) {
+            FKMuteParams pt = p;
+            pt.threads = threads;
+            const auto out = fk_filter_gather(in, ntr, ns, pt);
+            EXPECT_LE(error_vs_input(out, ref, in), 1e-5)
+                << "mode " << static_cast<int>(mode) << " threads " << threads << " " << cls;
+        }
+    }
+}
+
+TEST(FKPipeline, NonFiniteInputIsRejectedAtFirstMiddleAndLastSample) {
+    // NaN, +Inf and -Inf at the first, middle and last sample. The call throws before writing
+    // `out`, and the in-place call leaves the buffer (which is the input) unchanged.
+    const size_t ntr = 9;
+    const size_t ns = 33;
+    const float bad_values[] = {std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity()};
+    const size_t positions[] = {0, (ntr / 2) * ns + ns / 2, ntr * ns - 1};
+    const FKMuteParams p = event_params();
+    for (float value : bad_values) {
+        for (size_t pos : positions) {
+            auto in = random_gather(ntr, ns, 97);
+            in[pos] = value;
+            expect_nonfinite_error([&] { fk_filter_gather(in, ntr, ns, p); });
+
+            std::vector<float> out(in.size(), 7.0f);
+            expect_nonfinite_error([&] { fk_filter_gather(in.data(), out.data(), ntr, ns, p); });
+            EXPECT_EQ(out, std::vector<float>(in.size(), 7.0f)) << "pos " << pos;
+
+            std::vector<float> buf = in;
+            expect_nonfinite_error([&] { fk_filter_gather(buf.data(), buf.data(), ntr, ns, p); });
+            EXPECT_TRUE(same_values(buf, in)) << "in-place, pos " << pos;
+        }
+    }
+}
+
+TEST(FKPipeline, NonFiniteInputIsRejectedWithWorkerThreads) {
+    // 1001 x 1500 with four threads: the copy-in pass runs on workers, which must report the bad
+    // sample to the calling thread. The same thread then filters a clean gather correctly, so no
+    // partial state from the failed call is reused.
+    const size_t ntr = 1001;
+    const size_t ns = 1500;
+    const size_t positions[] = {0, (ntr / 2) * ns + ns / 2, ntr * ns - 1};
+    FKMuteParams p = event_params();
+    p.threads = 4;
+    const auto clean = random_gather(ntr, ns, 101);
+    for (size_t pos : positions) {
+        auto in = clean;
+        in[pos] = std::numeric_limits<float>::infinity();
+        std::vector<float> buf = in;
+        expect_nonfinite_error([&] { fk_filter_gather(buf.data(), buf.data(), ntr, ns, p); });
+        EXPECT_TRUE(same_values(buf, in)) << "pos " << pos;
+    }
+    const auto after = fk_filter_gather(clean, ntr, ns, p);
+    EXPECT_EQ(after, filter_on_fresh_thread(clean, ntr, ns, p));
+}
+
+TEST(FKPipeline, NonFiniteInputIsRejectedUnderSkippedColumnClasses) {
+    // All-zero weights zero every spectrum column after the time transform, so a non-finite sample
+    // would be discarded silently without the copy-in check. All-one weights take the identity
+    // path. Both must reject the same bad samples, and leave the buffer unchanged in place.
+    const size_t ntr = 9;
+    const size_t ns = 33;
+    const float bad_values[] = {std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity()};
+    const size_t positions[] = {0, (ntr / 2) * ns + ns / 2, ntr * ns - 1};
+    const FKMuteParams kinds[] = {all_ones_params(), all_zeros_params()};
+    for (const FKMuteParams& p : kinds) {
+        for (float value : bad_values) {
+            for (size_t pos : positions) {
+                auto in = random_gather(ntr, ns, 113);
+                in[pos] = value;
+                expect_nonfinite_error([&] { fk_filter_gather(in, ntr, ns, p); });
+
+                std::vector<float> buf = in;
+                expect_nonfinite_error(
+                    [&] { fk_filter_gather(buf.data(), buf.data(), ntr, ns, p); });
+                EXPECT_TRUE(same_values(buf, in)) << "in-place, pos " << pos;
+            }
+        }
+    }
+}
+
+TEST(FKWeight, EdgeArithmeticDoesNotOverflowNearDoubleMax) {
+    // h = 0.5 * 0.99 * 1.5e308 is about 7.4e307, so e - h and e + h overflow to infinity. With
+    // f = 50 and k = 1 / (3e306), v = -f / k = -1.5e308 sits on the v_min edge, where the weight is
+    // one half.
+    FKMuteParams p;
+    p.dt = 0.004;
+    p.dx = 1e306;
+    p.v_min = -1.5e308;
+    p.v_max = 1.5e308;
+    p.taper = 0.99;
+    p.mode = FKMode::Reject;
+    EXPECT_NEAR(fk_mute_weight(50.0, 1.0 / 3e306, p), 0.5, 1e-9);
+    // k = 0 gives v = +inf, outside every finite band, so the Reject weight is exactly 1.
+    EXPECT_DOUBLE_EQ(fk_mute_weight(50.0, 0.0, p), 1.0);
+}
+
+TEST(FKPipeline, ExtremeEdgeGeometryGivesFiniteOutput) {
+    // The same overflow reached through the pipeline. The v_min edge sits at -1.5e308 with a
+    // transition half width of about 7.4e307, so the edge arithmetic overflows. Every output must
+    // be finite.
+    FKMuteParams p;
+    p.dt = 0.004;
+    p.dx = 1e306;
+    p.v_min = -1.5e308;
+    p.v_max = 1.5e308;
+    p.taper = 0.99;
+    p.mode = FKMode::Reject;
+    p.pad_factor = 1.0;
+    p.edge_taper_traces = 0;
+    const size_t ntr = 3;
+    const size_t ns = 1000;
+    const auto in = random_gather(ntr, ns, 7);
+    const auto out = fk_filter_gather(in, ntr, ns, p);
+    ASSERT_EQ(out.size(), ntr * ns);
+    EXPECT_TRUE(std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); }));
+}
+
+// ---- Separable reference and the parallel passes ----
+
+namespace {
+
+// The definitions of direct_fk_reference (section 4, steps 3 to 7), evaluated one axis at a time
+// with tabulated roots. The 2D DFT is separable, so this is O(n0 * n1 * (ntraces + nsamples))
+// instead of O(n^4), which reaches gather sizes at which the parallel passes run. It shares no code
+// with pocketfft.
+std::vector<float> separable_fk_reference(const std::vector<float>& in, size_t ntr, size_t ns,
+                                          const FKMuteParams& p) {
+    using cd = std::complex<double>;
+    const size_t n0 = fk_padded_traces(ntr, p);
+    const size_t n1 = fk_padded_samples(ns, p);
+    const size_t nf = n1 / 2 + 1;
+
+    // Roots exp(-2 pi i a / n). The inverse transform uses their conjugates.
+    std::vector<cd> r0(n0);
+    std::vector<cd> r1(n1);
+    for (size_t a = 0; a < n0; ++a) {
+        const double ang = -2.0 * kPi * static_cast<double>(a) / static_cast<double>(n0);
+        r0[a] = cd(std::cos(ang), std::sin(ang));
+    }
+    for (size_t a = 0; a < n1; ++a) {
+        const double ang = -2.0 * kPi * static_cast<double>(a) / static_cast<double>(n1);
+        r1[a] = cd(std::cos(ang), std::sin(ang));
+    }
+
+    // Step 3: edge taper weights, as in direct_fk_reference.
+    std::vector<double> wt(ntr, 1.0);
+    for (size_t t = 0; t < ntr; ++t) {
+        if (t < p.edge_taper_traces) {
+            wt[t] *= taper_weight(t, p.edge_taper_traces);
+        }
+        if (ntr - 1 - t < p.edge_taper_traces) {
+            wt[t] *= taper_weight(ntr - 1 - t, p.edge_taper_traces);
+        }
+    }
+    std::vector<double> ws(ns, 1.0);
+    for (size_t s = 0; s < ns; ++s) {
+        if (s < p.edge_taper_samples) {
+            ws[s] *= taper_weight(s, p.edge_taper_samples);
+        }
+        if (ns - 1 - s < p.edge_taper_samples) {
+            ws[s] *= taper_weight(ns - 1 - s, p.edge_taper_samples);
+        }
+    }
+
+    // Time DFT of each data row, for the half spectrum: z(t, j) = sum_s x(t, s) exp(-2 pi i js/n1).
+    // j * s mod n1 is advanced by j, which is below n1, so one subtraction reduces it.
+    std::vector<cd> z(ntr * nf);
+    for (size_t t = 0; t < ntr; ++t) {
+        for (size_t j = 0; j < nf; ++j) {
+            cd acc(0.0, 0.0);
+            size_t idx = 0;
+            for (size_t s = 0; s < ns; ++s) {
+                acc += (static_cast<double>(in[t * ns + s]) * wt[t] * ws[s]) * r1[idx];
+                idx += j;
+                if (idx >= n1) {
+                    idx -= n1;
+                }
+            }
+            z[t * nf + j] = acc;
+        }
+    }
+
+    // Trace DFT, then the mute weight of each bin:
+    // y(i, j) = w(i, j) sum_t z(t, j) exp(-2 pi i it/n0).
+    std::vector<cd> y(n0 * nf);
+    const double df = 1.0 / (static_cast<double>(n1) * p.dt);
+    const double dk = 1.0 / (static_cast<double>(n0) * p.dx);
+    for (size_t i = 0; i < n0; ++i) {
+        const double k_index = (i <= (n0 - 1) / 2)
+                                   ? static_cast<double>(i)
+                                   : static_cast<double>(i) - static_cast<double>(n0);
+        for (size_t j = 0; j < nf; ++j) {
+            cd acc(0.0, 0.0);
+            size_t idx = 0;
+            for (size_t t = 0; t < ntr; ++t) {
+                acc += z[t * nf + j] * r0[idx];
+                idx += i;
+                if (idx >= n0) {
+                    idx -= n0;
+                }
+            }
+            const double w = fk_mute_weight(static_cast<double>(j) * df, k_index * dk, p);
+            y[i * nf + j] = acc * w;
+        }
+    }
+
+    // Inverse, using the Hermitian extension of the half spectrum as in direct_fk_reference.
+    auto yfull = [&](size_t i, size_t j) -> cd {
+        if (j < nf) {
+            return y[i * nf + j];
+        }
+        return std::conj(y[((n0 - i) % n0) * nf + (n1 - j)]);
+    };
+    // g(i, s) = sum_j yfull(i, j) exp(+2 pi i js/n1). ns <= n1, so s is below n1 as well.
+    std::vector<cd> g(n0 * ns);
+    for (size_t i = 0; i < n0; ++i) {
+        for (size_t s = 0; s < ns; ++s) {
+            cd acc(0.0, 0.0);
+            size_t idx = 0;
+            for (size_t j = 0; j < n1; ++j) {
+                acc += yfull(i, j) * std::conj(r1[idx]);
+                idx += s;
+                if (idx >= n1) {
+                    idx -= n1;
+                }
+            }
+            g[i * ns + s] = acc;
+        }
+    }
+    std::vector<float> out(ntr * ns);
+    const double scale = 1.0 / (static_cast<double>(n0) * static_cast<double>(n1));
+    for (size_t t = 0; t < ntr; ++t) {
+        for (size_t s = 0; s < ns; ++s) {
+            cd acc(0.0, 0.0);
+            size_t idx = 0;
+            for (size_t i = 0; i < n0; ++i) {
+                acc += g[i * ns + s] * std::conj(r0[idx]);
+                idx += t;
+                if (idx >= n0) {
+                    idx -= n0;
+                }
+            }
+            out[t * ns + s] = static_cast<float>(acc.real() * scale);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(FKPipeline, SeparableReferenceMatchesDirectReference) {
+    // The separable reference is trusted at large sizes only after it agrees with the direct one
+    // at a small odd size, with both edge tapers.
+    FKMuteParams p = event_params();
+    p.edge_taper_traces = 3;
+    p.edge_taper_samples = 2;
+    const size_t ntr = 9;
+    const size_t ns = 33;
+    const auto in = random_gather(ntr, ns, 911);
+    const auto direct = direct_fk_reference(in, ntr, ns, p);
+    const auto separable = separable_fk_reference(in, ntr, ns, p);
+    EXPECT_LE(error_vs_input(separable, direct, in), 1e-6);
+}
+
+TEST(FKPipeline, ParallelPassesAndPackedColumnsMatchReferenceAtLargeSize) {
+    // 512 x 512 at pad 1.5 gives a 768 x 768 padded grid. The weight table, the copy-in, the
+    // spatial passes over the packed mixed columns and the crop all exceed kParallelMinWork, so
+    // threads = 4 runs them on workers. The narrow band has ten runs of mixed columns, so the
+    // spatial transform is packed rather than run in place.
+    FKMuteParams p;
+    p.dt = 0.004;
+    p.dx = 1.0;
+    p.v_min = 1400.0;
+    p.v_max = 1550.0;
+    p.taper = 0.0;
+    p.mode = FKMode::Reject;
+    const size_t ntr = 512;
+    const size_t ns = 512;
+    const std::string cls = column_classes(ntr, ns, p);
+    size_t mixed_runs = 0;
+    size_t mixed = 0;
+    for (size_t j = 0; j < cls.size(); ++j) {
+        mixed += cls[j] == 'm' ? 1 : 0;
+        mixed_runs += (cls[j] == 'm' && (j == 0 || cls[j - 1] != 'm')) ? 1 : 0;
+    }
+    EXPECT_GE(mixed_runs, size_t{2}) << cls;
+    EXPECT_GE(fk_padded_traces(ntr, p) * mixed, size_t{262144}) << cls;
+
+    const auto in = random_gather(ntr, ns, 515);
+    const auto ref = separable_fk_reference(in, ntr, ns, p);
+    for (size_t threads : {size_t{1}, size_t{4}}) {
+        FKMuteParams pt = p;
+        pt.threads = threads;
+        const auto out = fk_filter_gather(in, ntr, ns, pt);
+        EXPECT_LE(error_vs_input(out, ref, in), 1e-5) << "threads " << threads;
+    }
 }

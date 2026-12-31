@@ -103,7 +103,7 @@ clean = basalt.fk_filter(shot["samples"], dt=shot["dt"], dx=12.5, v_min=-1500, v
 basalt.write_segy("clean.segy", clean, shot["dt"], headers=shot["headers"])
 ```
 
-- Arrays are `(traces, samples)`, of any size.
+- Arrays are `(traces, samples)`, of any size. Pass `(gathers, traces, samples)` to filter many gathers of one shape in a single call, with `threads=0` to spread them over all cores.
 - `taper` is a fraction of the band edge, not m/s as in the command-line tool.
 - `read_segy` needs big-endian files with a fixed trace length. The command-line tool also reads little-endian and variable-length files.
 

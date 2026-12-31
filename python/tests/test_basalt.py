@@ -311,9 +311,32 @@ def test_float64_and_fortran_order_inputs_are_accepted():
     assert np.array_equal(from_fortran, expected)
 
 
-def test_non_2d_input_raises_value_error():
+def test_wrong_number_of_dimensions_raises_value_error():
     _raises(ValueError, basalt.fk_filter, np.zeros(100, dtype=np.float32), 0.004, 25.0)
-    _raises(ValueError, basalt.fk_filter, np.zeros((2, 3, 4), dtype=np.float32), 0.004, 25.0)
+    _raises(ValueError, basalt.fk_filter, np.zeros((2, 3, 4, 5), dtype=np.float32), 0.004, 25.0)
+
+
+def test_stack_of_gathers_equals_filtering_each_one():
+    rng = np.random.default_rng(5)
+    stack = rng.standard_normal((5, 37, 53)).astype(np.float32)
+    untouched = stack.copy()
+    params = dict(v_min=-800.0, v_max=1200.0, taper=0.2, edge_taper_traces=3)
+    expected = np.stack([basalt.fk_filter(gather, 0.004, 25.0, **params) for gather in stack])
+    for threads in (1, 3, 0):
+        got = basalt.fk_filter(stack, 0.004, 25.0, threads=threads, **params)
+        assert got.shape == stack.shape and got.dtype == np.float32
+        assert np.array_equal(got, expected), threads
+    assert np.array_equal(stack, untouched)
+
+
+def test_stack_edge_cases():
+    rng = np.random.default_rng(6)
+    stack = rng.standard_normal((3, 8, 16)).astype(np.float32)
+    one = basalt.fk_filter(stack[:1], 0.004, 25.0)
+    assert np.array_equal(one[0], basalt.fk_filter(stack[0], 0.004, 25.0))
+    assert basalt.fk_filter(stack[:0], 0.004, 25.0).shape == (0, 8, 16)
+    stack[2, 4, 4] = np.nan
+    _raises(ValueError, basalt.fk_filter, stack, 0.004, 25.0, threads=2)
 
 
 def test_bad_mode_raises_value_error():
